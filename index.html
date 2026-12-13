@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#191822">
+<title>Мой кинодневник</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{color-scheme:dark;--bg:#191822;--panel:#242330;--line:#3d3a4b;--ink:#f7f4fb;--muted:#c0bbce;--accent:#e5fe96}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{width:min(100%,680px);margin:auto;padding:calc(32px + env(safe-area-inset-top)) 18px calc(36px + env(safe-area-inset-bottom))}
+h1{font-size:clamp(36px,8vw,60px);letter-spacing:-.07em;line-height:1;margin:0 0 24px}
+h2{font-size:21px;margin:0 0 14px}
+form,article{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:18px}
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:12px}
+label{display:grid;gap:6px;margin-bottom:12px}
+label span,small{color:var(--muted)}
+input,select,button{font:inherit;border:1px solid var(--line);border-radius:12px;min-height:44px;color:inherit}
+input,select{width:100%;padding:8px 11px;background:var(--bg)}
+button{cursor:pointer;background:var(--panel);padding:8px 13px}
+button:disabled{opacity:.55;cursor:default}
+.primary,button[aria-pressed=true]{color:#1d230f;background:var(--accent);border-color:var(--accent);font-weight:650}
+:focus-visible{outline:2px solid #e5fe96;outline-offset:3px}
+section{margin-top:27px}
+nav,.actions{display:flex;flex-wrap:wrap;gap:8px}
+article{margin-top:10px}
+article h3{margin:0 0 3px;overflow-wrap:anywhere}
+article .actions{margin-top:12px}
+.meta,#empty{color:var(--muted)}
+#notice{min-height:1.5em;margin:8px 0 0;color:#ffcaab}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Мой кинодневник</h1>
+<form id="movie-form">
+  <h2 id="form-heading">Добавить фильм</h2>
+  <label><span>Название</span><input id="title" required maxlength="160" placeholder="Например, Интерстеллар"></label>
+  <div class="fields">
+    <label><span>Жанр</span><input id="genre" required maxlength="60" list="genres" placeholder="Выбери или впиши жанр"></label>
+    <datalist id="genres"><option value="Комедия"><option value="Драма"><option value="Фантастика"><option value="Триллер"><option value="Детектив"><option value="Ужасы"><option value="Мелодрама"><option value="Боевик"><option value="Фэнтези"><option value="Документальный"><option value="Анимация"></datalist>
+    <label><span>Статус</span><select id="status"><option value="planned">Буду смотреть</option><option value="watched">Посмотрела</option></select></label>
+    <label id="rating-field" hidden><span>Оценка</span><select id="rating"><option value="">Пока без оценки</option></select></label>
+  </div>
+  <div class="actions">
+    <button class="primary" id="save" type="submit">Добавить</button>
+    <button id="cancel" type="button" hidden>Отмена</button>
+  </div>
+</form>
+<p id="notice" role="status"></p>
+<section aria-labelledby="collection-heading">
+  <h2 id="collection-heading">Мои фильмы</h2>
+  <nav aria-label="Фильтр по статусу">
+    <button data-filter="all" aria-pressed="true">Все</button>
+    <button data-filter="planned" aria-pressed="false">Буду смотреть</button>
+    <button data-filter="watched" aria-pressed="false">Посмотрела</button>
+  </nav>
+  <p id="empty"></p>
+  <div id="movies"></div>
+</section>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const form = byId('movie-form');
+const title = byId('title');
+const genre = byId('genre');
+const status = byId('status');
+const rating = byId('rating');
+const save = byId('save');
+const cancel = byId('cancel');
+const notice = byId('notice');
+const list = byId('movies');
+const filters = [...document.querySelectorAll('[data-filter]')];
+const telegram = window.Telegram?.WebApp;
+const inTelegram = Boolean(telegram?.initData);
+const cloud = inTelegram && telegram.isVersionAtLeast('6.9') ? telegram.CloudStorage : null;
+const prefix = 'kino_movie_';
+const localKey = inTelegram
+  ? 'kinodiary.local.' + (telegram.initDataUnsafe?.user?.id ?? 'telegram')
+  : 'kinodiary.preview';
+const statuses = {planned: 'Буду смотреть', watched: 'Посмотрела'};
+let movies = [];
+let editing = null;
+let filter = 'all';
+let ready = false;
+let busy = false;
+
+for (let value = 1; value <= 10; value++) rating.add(new Option(value + ' из 10', value));
+if (inTelegram) {
+  telegram.ready();
+  telegram.expand();
+}
+
+function cloudRequest(method, ...args) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Telegram storage timeout')), 12000);
+    try {
+      cloud[method](...args, (error, value) => {
+        clearTimeout(timeout);
+        if (error || value === false) reject(new Error(error || 'Telegram storage error'));
+        else resolve(value);
+      });
+    } catch (error) {
+      clearTimeout(timeout);
+      reject(error);
+    }
+  });
+}
+
+async function loadMovies() {
+  if (!cloud) return JSON.parse(localStorage.getItem(localKey) || '[]');
+  const keys = (await cloudRequest('getKeys')).filter(key => key.startsWith(prefix));
+  const records = [];
+  for (let offset = 0; offset < keys.length; offset += 100) {
+    const values = await cloudRequest('getItems', keys.slice(offset, offset + 100));
+    for (const value of Object.values(values)) {
+      if (value) records.push(JSON.parse(value));
+    }
+  }
+  return records;
+}
+
+async function persist(movie, nextMovies, remove = false) {
+  if (!cloud) {
+    localStorage.setItem(localKey, JSON.stringify(nextMovies));
+    return;
+  }
+  const key = prefix + movie.id;
+  if (remove) await cloudRequest('removeItem', key);
+  else await cloudRequest('setItem', key, JSON.stringify(movie));
+}
+
+function syncForm() {
+  const watched = status.value === 'watched';
+  byId('rating-field').hidden = !watched;
+  rating.disabled = !watched || busy || !ready;
+  byId('form-heading').textContent = editing ? 'Редактировать фильм' : 'Добавить фильм';
+  save.textContent = editing ? 'Сохранить' : 'Добавить';
+  cancel.hidden = !editing;
+}
+
+function setBusy(value) {
+  busy = value;
+  for (const field of form.elements) field.disabled = busy || !ready;
+  syncForm();
+  render();
+}
+
+function resetForm() {
+  editing = null;
+  form.reset();
+  syncForm();
+}
+
+function editMovie(movie) {
+  if (busy) return;
+  editing = movie;
+  title.value = movie.title;
+  genre.value = movie.genre;
+  status.value = movie.status;
+  rating.value = movie.rating ?? '';
+  syncForm();
+  title.focus();
+}
+
+function action(text, handler) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = text;
+  button.disabled = busy;
+  button.addEventListener('click', handler);
+  return button;
+}
+
+function render() {
+  for (const button of filters) button.setAttribute('aria-pressed', String(button.dataset.filter === filter));
+  const visible = movies.filter(movie => filter === 'all' || movie.status === filter)
+    .sort((a, b) => b.created - a.created);
+  byId('empty').textContent = ready && !visible.length
+    ? (filter === 'all' ? 'Здесь появятся добавленные фильмы.' : 'В этом списке пока нет фильмов.')
+    : '';
+  list.replaceChildren();
+  for (const movie of visible) {
+    const card = document.createElement('article');
+    const heading = document.createElement('h3');
+    const details = document.createElement('div');
+    const actions = document.createElement('div');
+    heading.textContent = movie.title;
+    details.className = 'meta';
+    details.textContent = [movie.genre, statuses[movie.status], movie.rating && ('★ ' + movie.rating + '/10')].filter(Boolean).join(' · ');
+    actions.className = 'actions';
+    actions.append(action('Изменить', () => editMovie(movie)));
+    actions.append(action('Удалить', () => removeMovie(movie)));
+    card.append(heading, details, actions);
+    list.append(card);
+  }
+}
+
+async function removeMovie(movie) {
+  if (busy || !window.confirm('Удалить «' + movie.title + '»?')) return;
+  setBusy(true);
+  notice.textContent = '';
+  try {
+    const next = movies.filter(item => item.id !== movie.id);
+    await persist(movie, next, true);
+    movies = next;
+    if (editing?.id === movie.id) resetForm();
+  } catch {
+    notice.textContent = 'Не удалось удалить фильм. Попробуй ещё раз.';
+  } finally {
+    setBusy(false);
+  }
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy || !ready) return;
+  if (!title.value.trim() || !genre.value.trim()) {
+    notice.textContent = 'Впиши название и жанр фильма.';
+    (!title.value.trim() ? title : genre).focus();
+    return;
+  }
+
+  const movie = {
+    id: editing?.id ?? (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2)),
+    created: editing?.created ?? Date.now(),
+    title: title.value.trim(),
+    genre: genre.value.trim(),
+    status: status.value,
+    rating: status.value === 'watched' && rating.value ? Number(rating.value) : null,
+  };
+  const next = editing ? movies.map(item => item.id === movie.id ? movie : item) : [...movies, movie];
+  notice.textContent = '';
+  setBusy(true);
+  try {
+    await persist(movie, next);
+    movies = next;
+    if (filter !== 'all') filter = movie.status;
+    resetForm();
+  } catch {
+    notice.textContent = 'Не удалось сохранить фильм. Попробуй ещё раз.';
+  } finally {
+    setBusy(false);
+  }
+});
+
+status.addEventListener('change', syncForm);
+cancel.addEventListener('click', () => {
+  resetForm();
+  notice.textContent = '';
+});
+for (const button of filters) {
+  button.addEventListener('click', () => {
+    filter = button.dataset.filter;
+    render();
+  });
+}
+
+async function start() {
+  setBusy(true);
+  notice.textContent = 'Загружаю фильмы…';
+  try {
+    movies = await loadMovies();
+    ready = true;
+    notice.textContent = '';
+  } catch {
+    notice.textContent = 'Не удалось загрузить фильмы. ';
+    notice.append(action('Повторить', start));
+    notice.lastChild.disabled = false;
+  } finally {
+    setBusy(false);
+  }
+}
+
+start();
+</script>
+</body>
+</html>
